@@ -926,7 +926,10 @@ fn side_by_side_hunk_separator_line(
         style_context.theme,
         style_context.color_level,
     );
-    let left = RtLine::from(vec![RtSpan::styled(spacer.clone(), gutter_style), "⋮".dim()]);
+    let left = RtLine::from(vec![
+        RtSpan::styled(spacer.clone(), gutter_style),
+        "⋮".dim(),
+    ]);
     let right = RtLine::from(vec![RtSpan::styled(spacer, gutter_style), "⋮".dim()]);
     merge_side_by_side_lines(Some(&left), Some(&right), column_width)
 }
