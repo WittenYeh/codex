@@ -610,8 +610,8 @@ fn render_update_change(
 
     let line_number_width = line_number_width(max_line_number);
     let column_width = width.saturating_sub(SIDE_BY_SIDE_DIVIDER.len()) / 2;
-    let render_side_by_side = width >= SIDE_BY_SIDE_MIN_WIDTH
-        && column_width >= SIDE_BY_SIDE_MIN_COLUMN_WIDTH;
+    let render_side_by_side =
+        width >= SIDE_BY_SIDE_MIN_WIDTH && column_width >= SIDE_BY_SIDE_MIN_COLUMN_WIDTH;
 
     if render_side_by_side {
         let mut is_first_hunk = true;
@@ -879,7 +879,8 @@ fn push_side_by_side_row(
     line_number_width: usize,
     style_context: DiffRenderStyleContext,
 ) {
-    let left_lines = render_side_by_side_cell_lines(old, column_width, line_number_width, style_context);
+    let left_lines =
+        render_side_by_side_cell_lines(old, column_width, line_number_width, style_context);
     let right_lines =
         render_side_by_side_cell_lines(new, column_width, line_number_width, style_context);
     let row_count = left_lines.len().max(right_lines.len());
