@@ -1,4 +1,4 @@
-//! Renders unified diffs with line numbers, gutter signs, and optional syntax
+//! Renders diffs with line numbers, gutter signs, and optional syntax
 //! highlighting.
 //!
 //! Each `FileChange` variant (Add / Delete / Update) is rendered as a block of
@@ -42,6 +42,7 @@ use ratatui::text::Line as RtLine;
 use ratatui::text::Span as RtSpan;
 use ratatui::widgets::Paragraph;
 use std::collections::HashMap;
+use std::collections::VecDeque;
 use std::path::Path;
 use std::path::PathBuf;
 
@@ -49,6 +50,17 @@ use unicode_width::UnicodeWidthChar;
 
 /// Display width of a tab character in columns.
 const TAB_WIDTH: usize = 4;
+const SIDE_BY_SIDE_DIVIDER: &str = " │ ";
+const SIDE_BY_SIDE_MIN_WIDTH: usize = 48;
+const SIDE_BY_SIDE_MIN_COLUMN_WIDTH: usize = 20;
+
+#[derive(Clone)]
+struct SideBySideCell {
+    line_number: usize,
+    kind: DiffLineType,
+    text: String,
+    syntax_spans: Option<Vec<RtSpan<'static>>>,
+}
 
 // -- Diff background palette --------------------------------------------------
 //
@@ -543,194 +555,416 @@ fn render_change(
             }
         }
         FileChange::Update { unified_diff, .. } => {
-            if let Ok(patch) = diffy::Patch::from_str(unified_diff) {
-                let mut max_line_number = 0;
-                let mut total_diff_bytes: usize = 0;
-                let mut total_diff_lines: usize = 0;
-                for h in patch.hunks() {
-                    let mut old_ln = h.old_range().start();
-                    let mut new_ln = h.new_range().start();
-                    for l in h.lines() {
-                        let text = match l {
-                            diffy::Line::Insert(t)
-                            | diffy::Line::Delete(t)
-                            | diffy::Line::Context(t) => t,
-                        };
-                        total_diff_bytes += text.len();
-                        total_diff_lines += 1;
-                        match l {
-                            diffy::Line::Insert(_) => {
-                                max_line_number = max_line_number.max(new_ln);
-                                new_ln += 1;
-                            }
-                            diffy::Line::Delete(_) => {
-                                max_line_number = max_line_number.max(old_ln);
-                                old_ln += 1;
-                            }
-                            diffy::Line::Context(_) => {
-                                max_line_number = max_line_number.max(new_ln);
-                                old_ln += 1;
-                                new_ln += 1;
-                            }
-                        }
-                    }
+            render_update_change(unified_diff, out, width, lang, style_context);
+        }
+    }
+}
+
+fn render_update_change(
+    unified_diff: &str,
+    out: &mut Vec<RtLine<'static>>,
+    width: usize,
+    lang: Option<&str>,
+    style_context: DiffRenderStyleContext,
+) {
+    let Ok(patch) = diffy::Patch::from_str(unified_diff) else {
+        return;
+    };
+
+    let mut max_line_number = 0;
+    let mut total_diff_bytes: usize = 0;
+    let mut total_diff_lines: usize = 0;
+    for h in patch.hunks() {
+        let mut old_ln = h.old_range().start();
+        let mut new_ln = h.new_range().start();
+        for l in h.lines() {
+            let text = match l {
+                diffy::Line::Insert(t) | diffy::Line::Delete(t) | diffy::Line::Context(t) => t,
+            };
+            total_diff_bytes += text.len();
+            total_diff_lines += 1;
+            match l {
+                diffy::Line::Insert(_) => {
+                    max_line_number = max_line_number.max(new_ln);
+                    new_ln += 1;
                 }
-
-                // Skip per-line syntax highlighting when the patch is too
-                // large — avoids thousands of parser initializations that
-                // would stall rendering on big diffs.
-                let diff_lang = if exceeds_highlight_limits(total_diff_bytes, total_diff_lines) {
-                    None
-                } else {
-                    lang
-                };
-
-                let line_number_width = line_number_width(max_line_number);
-                let mut is_first_hunk = true;
-                for h in patch.hunks() {
-                    if !is_first_hunk {
-                        let spacer = format!("{:width$} ", "", width = line_number_width.max(1));
-                        let spacer_span = RtSpan::styled(
-                            spacer,
-                            style_gutter_for(
-                                DiffLineType::Context,
-                                style_context.theme,
-                                style_context.color_level,
-                            ),
-                        );
-                        out.push(RtLine::from(vec![spacer_span, "⋮".dim()]));
-                    }
-                    is_first_hunk = false;
-
-                    // Highlight each hunk as a single block so syntect parser
-                    // state is preserved across consecutive lines.
-                    let hunk_syntax_lines = diff_lang.and_then(|language| {
-                        let hunk_text: String = h
-                            .lines()
-                            .iter()
-                            .map(|line| match line {
-                                diffy::Line::Insert(text)
-                                | diffy::Line::Delete(text)
-                                | diffy::Line::Context(text) => *text,
-                            })
-                            .collect();
-                        let syntax_lines = highlight_code_to_styled_spans(&hunk_text, language)?;
-                        (syntax_lines.len() == h.lines().len()).then_some(syntax_lines)
-                    });
-
-                    let mut old_ln = h.old_range().start();
-                    let mut new_ln = h.new_range().start();
-                    for (line_idx, l) in h.lines().iter().enumerate() {
-                        let syntax_spans = hunk_syntax_lines
-                            .as_ref()
-                            .and_then(|syntax_lines| syntax_lines.get(line_idx));
-                        match l {
-                            diffy::Line::Insert(text) => {
-                                let s = text.trim_end_matches('\n');
-                                if let Some(syn) = syntax_spans {
-                                    out.extend(
-                                        push_wrapped_diff_line_inner_with_theme_and_color_level(
-                                            new_ln,
-                                            DiffLineType::Insert,
-                                            s,
-                                            width,
-                                            line_number_width,
-                                            Some(syn),
-                                            style_context.theme,
-                                            style_context.color_level,
-                                            style_context.diff_backgrounds,
-                                        ),
-                                    );
-                                } else {
-                                    out.extend(
-                                        push_wrapped_diff_line_inner_with_theme_and_color_level(
-                                            new_ln,
-                                            DiffLineType::Insert,
-                                            s,
-                                            width,
-                                            line_number_width,
-                                            None,
-                                            style_context.theme,
-                                            style_context.color_level,
-                                            style_context.diff_backgrounds,
-                                        ),
-                                    );
-                                }
-                                new_ln += 1;
-                            }
-                            diffy::Line::Delete(text) => {
-                                let s = text.trim_end_matches('\n');
-                                if let Some(syn) = syntax_spans {
-                                    out.extend(
-                                        push_wrapped_diff_line_inner_with_theme_and_color_level(
-                                            old_ln,
-                                            DiffLineType::Delete,
-                                            s,
-                                            width,
-                                            line_number_width,
-                                            Some(syn),
-                                            style_context.theme,
-                                            style_context.color_level,
-                                            style_context.diff_backgrounds,
-                                        ),
-                                    );
-                                } else {
-                                    out.extend(
-                                        push_wrapped_diff_line_inner_with_theme_and_color_level(
-                                            old_ln,
-                                            DiffLineType::Delete,
-                                            s,
-                                            width,
-                                            line_number_width,
-                                            None,
-                                            style_context.theme,
-                                            style_context.color_level,
-                                            style_context.diff_backgrounds,
-                                        ),
-                                    );
-                                }
-                                old_ln += 1;
-                            }
-                            diffy::Line::Context(text) => {
-                                let s = text.trim_end_matches('\n');
-                                if let Some(syn) = syntax_spans {
-                                    out.extend(
-                                        push_wrapped_diff_line_inner_with_theme_and_color_level(
-                                            new_ln,
-                                            DiffLineType::Context,
-                                            s,
-                                            width,
-                                            line_number_width,
-                                            Some(syn),
-                                            style_context.theme,
-                                            style_context.color_level,
-                                            style_context.diff_backgrounds,
-                                        ),
-                                    );
-                                } else {
-                                    out.extend(
-                                        push_wrapped_diff_line_inner_with_theme_and_color_level(
-                                            new_ln,
-                                            DiffLineType::Context,
-                                            s,
-                                            width,
-                                            line_number_width,
-                                            None,
-                                            style_context.theme,
-                                            style_context.color_level,
-                                            style_context.diff_backgrounds,
-                                        ),
-                                    );
-                                }
-                                old_ln += 1;
-                                new_ln += 1;
-                            }
-                        }
-                    }
+                diffy::Line::Delete(_) => {
+                    max_line_number = max_line_number.max(old_ln);
+                    old_ln += 1;
+                }
+                diffy::Line::Context(_) => {
+                    max_line_number = max_line_number.max(new_ln);
+                    old_ln += 1;
+                    new_ln += 1;
                 }
             }
         }
     }
+
+    // Skip per-line syntax highlighting when the patch is too large.
+    let diff_lang = if exceeds_highlight_limits(total_diff_bytes, total_diff_lines) {
+        None
+    } else {
+        lang
+    };
+
+    let line_number_width = line_number_width(max_line_number);
+    let column_width = width.saturating_sub(SIDE_BY_SIDE_DIVIDER.len()) / 2;
+    let render_side_by_side = width >= SIDE_BY_SIDE_MIN_WIDTH
+        && column_width >= SIDE_BY_SIDE_MIN_COLUMN_WIDTH;
+
+    if render_side_by_side {
+        let mut is_first_hunk = true;
+        for h in patch.hunks() {
+            if !is_first_hunk {
+                out.push(side_by_side_hunk_separator_line(
+                    column_width,
+                    line_number_width,
+                    style_context,
+                ));
+            }
+            is_first_hunk = false;
+
+            // Highlight each hunk as one block so parser state is preserved.
+            let hunk_syntax_lines = diff_lang.and_then(|language| {
+                let hunk_text: String = h
+                    .lines()
+                    .iter()
+                    .map(|line| match line {
+                        diffy::Line::Insert(text)
+                        | diffy::Line::Delete(text)
+                        | diffy::Line::Context(text) => *text,
+                    })
+                    .collect();
+                let syntax_lines = highlight_code_to_styled_spans(&hunk_text, language)?;
+                (syntax_lines.len() == h.lines().len()).then_some(syntax_lines)
+            });
+
+            let mut old_ln = h.old_range().start();
+            let mut new_ln = h.new_range().start();
+            let mut pending_old: VecDeque<SideBySideCell> = VecDeque::new();
+            let mut pending_new: VecDeque<SideBySideCell> = VecDeque::new();
+
+            for (line_idx, l) in h.lines().iter().enumerate() {
+                let syntax_spans = hunk_syntax_lines
+                    .as_ref()
+                    .and_then(|syntax_lines| syntax_lines.get(line_idx).cloned());
+                match l {
+                    diffy::Line::Delete(text) => {
+                        pending_old.push_back(SideBySideCell {
+                            line_number: old_ln,
+                            kind: DiffLineType::Delete,
+                            text: text.trim_end_matches('\n').to_string(),
+                            syntax_spans,
+                        });
+                        old_ln += 1;
+                    }
+                    diffy::Line::Insert(text) => {
+                        pending_new.push_back(SideBySideCell {
+                            line_number: new_ln,
+                            kind: DiffLineType::Insert,
+                            text: text.trim_end_matches('\n').to_string(),
+                            syntax_spans,
+                        });
+                        new_ln += 1;
+                    }
+                    diffy::Line::Context(text) => {
+                        flush_pending_side_by_side_cells(
+                            out,
+                            &mut pending_old,
+                            &mut pending_new,
+                            column_width,
+                            line_number_width,
+                            style_context,
+                        );
+
+                        let content = text.trim_end_matches('\n').to_string();
+                        let old_cell = SideBySideCell {
+                            line_number: old_ln,
+                            kind: DiffLineType::Context,
+                            text: content.clone(),
+                            syntax_spans: syntax_spans.clone(),
+                        };
+                        let new_cell = SideBySideCell {
+                            line_number: new_ln,
+                            kind: DiffLineType::Context,
+                            text: content,
+                            syntax_spans,
+                        };
+                        push_side_by_side_row(
+                            out,
+                            Some(&old_cell),
+                            Some(&new_cell),
+                            column_width,
+                            line_number_width,
+                            style_context,
+                        );
+                        old_ln += 1;
+                        new_ln += 1;
+                    }
+                }
+            }
+
+            flush_pending_side_by_side_cells(
+                out,
+                &mut pending_old,
+                &mut pending_new,
+                column_width,
+                line_number_width,
+                style_context,
+            );
+        }
+        return;
+    }
+
+    let mut is_first_hunk = true;
+    for h in patch.hunks() {
+        if !is_first_hunk {
+            let spacer = format!("{:width$} ", "", width = line_number_width.max(1));
+            let spacer_span = RtSpan::styled(
+                spacer,
+                style_gutter_for(
+                    DiffLineType::Context,
+                    style_context.theme,
+                    style_context.color_level,
+                ),
+            );
+            out.push(RtLine::from(vec![spacer_span, "⋮".dim()]));
+        }
+        is_first_hunk = false;
+
+        // Highlight each hunk as a single block so syntect parser
+        // state is preserved across consecutive lines.
+        let hunk_syntax_lines = diff_lang.and_then(|language| {
+            let hunk_text: String = h
+                .lines()
+                .iter()
+                .map(|line| match line {
+                    diffy::Line::Insert(text)
+                    | diffy::Line::Delete(text)
+                    | diffy::Line::Context(text) => *text,
+                })
+                .collect();
+            let syntax_lines = highlight_code_to_styled_spans(&hunk_text, language)?;
+            (syntax_lines.len() == h.lines().len()).then_some(syntax_lines)
+        });
+
+        let mut old_ln = h.old_range().start();
+        let mut new_ln = h.new_range().start();
+        for (line_idx, l) in h.lines().iter().enumerate() {
+            let syntax_spans = hunk_syntax_lines
+                .as_ref()
+                .and_then(|syntax_lines| syntax_lines.get(line_idx));
+            match l {
+                diffy::Line::Insert(text) => {
+                    let s = text.trim_end_matches('\n');
+                    if let Some(syn) = syntax_spans {
+                        out.extend(push_wrapped_diff_line_inner_with_theme_and_color_level(
+                            new_ln,
+                            DiffLineType::Insert,
+                            s,
+                            width,
+                            line_number_width,
+                            Some(syn),
+                            style_context.theme,
+                            style_context.color_level,
+                            style_context.diff_backgrounds,
+                        ));
+                    } else {
+                        out.extend(push_wrapped_diff_line_inner_with_theme_and_color_level(
+                            new_ln,
+                            DiffLineType::Insert,
+                            s,
+                            width,
+                            line_number_width,
+                            None,
+                            style_context.theme,
+                            style_context.color_level,
+                            style_context.diff_backgrounds,
+                        ));
+                    }
+                    new_ln += 1;
+                }
+                diffy::Line::Delete(text) => {
+                    let s = text.trim_end_matches('\n');
+                    if let Some(syn) = syntax_spans {
+                        out.extend(push_wrapped_diff_line_inner_with_theme_and_color_level(
+                            old_ln,
+                            DiffLineType::Delete,
+                            s,
+                            width,
+                            line_number_width,
+                            Some(syn),
+                            style_context.theme,
+                            style_context.color_level,
+                            style_context.diff_backgrounds,
+                        ));
+                    } else {
+                        out.extend(push_wrapped_diff_line_inner_with_theme_and_color_level(
+                            old_ln,
+                            DiffLineType::Delete,
+                            s,
+                            width,
+                            line_number_width,
+                            None,
+                            style_context.theme,
+                            style_context.color_level,
+                            style_context.diff_backgrounds,
+                        ));
+                    }
+                    old_ln += 1;
+                }
+                diffy::Line::Context(text) => {
+                    let s = text.trim_end_matches('\n');
+                    if let Some(syn) = syntax_spans {
+                        out.extend(push_wrapped_diff_line_inner_with_theme_and_color_level(
+                            new_ln,
+                            DiffLineType::Context,
+                            s,
+                            width,
+                            line_number_width,
+                            Some(syn),
+                            style_context.theme,
+                            style_context.color_level,
+                            style_context.diff_backgrounds,
+                        ));
+                    } else {
+                        out.extend(push_wrapped_diff_line_inner_with_theme_and_color_level(
+                            new_ln,
+                            DiffLineType::Context,
+                            s,
+                            width,
+                            line_number_width,
+                            None,
+                            style_context.theme,
+                            style_context.color_level,
+                            style_context.diff_backgrounds,
+                        ));
+                    }
+                    old_ln += 1;
+                    new_ln += 1;
+                }
+            }
+        }
+    }
+}
+
+fn flush_pending_side_by_side_cells(
+    out: &mut Vec<RtLine<'static>>,
+    pending_old: &mut VecDeque<SideBySideCell>,
+    pending_new: &mut VecDeque<SideBySideCell>,
+    column_width: usize,
+    line_number_width: usize,
+    style_context: DiffRenderStyleContext,
+) {
+    while !pending_old.is_empty() || !pending_new.is_empty() {
+        let old = pending_old.pop_front();
+        let new = pending_new.pop_front();
+        push_side_by_side_row(
+            out,
+            old.as_ref(),
+            new.as_ref(),
+            column_width,
+            line_number_width,
+            style_context,
+        );
+    }
+}
+
+fn push_side_by_side_row(
+    out: &mut Vec<RtLine<'static>>,
+    old: Option<&SideBySideCell>,
+    new: Option<&SideBySideCell>,
+    column_width: usize,
+    line_number_width: usize,
+    style_context: DiffRenderStyleContext,
+) {
+    let left_lines = render_side_by_side_cell_lines(old, column_width, line_number_width, style_context);
+    let right_lines =
+        render_side_by_side_cell_lines(new, column_width, line_number_width, style_context);
+    let row_count = left_lines.len().max(right_lines.len());
+    for idx in 0..row_count {
+        out.push(merge_side_by_side_lines(
+            left_lines.get(idx),
+            right_lines.get(idx),
+            column_width,
+        ));
+    }
+}
+
+fn render_side_by_side_cell_lines(
+    cell: Option<&SideBySideCell>,
+    column_width: usize,
+    line_number_width: usize,
+    style_context: DiffRenderStyleContext,
+) -> Vec<RtLine<'static>> {
+    let Some(cell) = cell else {
+        return vec![RtLine::from("")];
+    };
+    push_wrapped_diff_line_inner_with_theme_and_color_level(
+        cell.line_number,
+        cell.kind,
+        &cell.text,
+        column_width,
+        line_number_width,
+        cell.syntax_spans.as_deref(),
+        style_context.theme,
+        style_context.color_level,
+        style_context.diff_backgrounds,
+    )
+}
+
+fn side_by_side_hunk_separator_line(
+    column_width: usize,
+    line_number_width: usize,
+    style_context: DiffRenderStyleContext,
+) -> RtLine<'static> {
+    let spacer = format!("{:width$} ", "", width = line_number_width.max(1));
+    let gutter_style = style_gutter_for(
+        DiffLineType::Context,
+        style_context.theme,
+        style_context.color_level,
+    );
+    let left = RtLine::from(vec![RtSpan::styled(spacer.clone(), gutter_style), "⋮".dim()]);
+    let right = RtLine::from(vec![RtSpan::styled(spacer, gutter_style), "⋮".dim()]);
+    merge_side_by_side_lines(Some(&left), Some(&right), column_width)
+}
+
+fn merge_side_by_side_lines(
+    left: Option<&RtLine<'static>>,
+    right: Option<&RtLine<'static>>,
+    column_width: usize,
+) -> RtLine<'static> {
+    let mut spans = side_line_to_spans(left, column_width);
+    spans.push(RtSpan::styled(
+        SIDE_BY_SIDE_DIVIDER,
+        Style::default().add_modifier(Modifier::DIM),
+    ));
+    spans.extend(side_line_to_spans(right, column_width));
+    RtLine::from(spans)
+}
+
+fn side_line_to_spans(line: Option<&RtLine<'static>>, width: usize) -> Vec<RtSpan<'static>> {
+    let mut spans = line.map_or_else(Vec::new, |line| line.spans.to_vec());
+    let fill_style = line.map_or_else(Style::default, |line| line.style);
+    let used = spans_display_width(&spans);
+    if used < width {
+        spans.push(RtSpan::styled(" ".repeat(width - used), fill_style));
+    }
+    spans
+}
+
+fn spans_display_width(spans: &[RtSpan<'_>]) -> usize {
+    spans
+        .iter()
+        .map(|span| text_display_width(span.content.as_ref()))
+        .sum()
+}
+
+fn text_display_width(text: &str) -> usize {
+    text.chars()
+        .map(|ch| ch.width().unwrap_or(if ch == '\t' { TAB_WIDTH } else { 0 }))
+        .sum()
 }
 
 /// Format a path for display relative to the current working directory when
